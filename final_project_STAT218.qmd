@@ -1,0 +1,404 @@
+---
+title: "Final Project STAT218"
+format: html
+editor: visual
+---
+
+## The Marathon: Analyzing the Factors Behind Performance
+
+By Ethan Sholk \| Middlebury College Statistics
+
+**Introduction**
+
+The marathon is one of the most popular running events in the world, and there are many different conditions that factor into one's performance. As a collegiate runner myself, I want to learn more about how different factors are related to performance, as well as help people adjust their effort based on certain conditions.
+
+Research Question: What factors are connected to variation in average marathon time, and how can one adjust their race-day plan based on their marathon's conditions?
+
+First I loaded up my libraries and dataset. Thank you to Michael Knudson ("michael-p-k") on GitHub for this dataset.
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(lubridate)
+library(ggridges)
+library(ranger)
+library(caret)
+library(mice)
+marathon_data <- read_csv("full_2022-06-10_12-03-57.csv")
+```
+
+The original dataset from GitHub has time values formatted as, for example, "0 days 02:38:22," so I first needed to turn those values into numbers that the algorithms could process. Using a function from the lubridate package, I converted these times into total minutes. After doing some unsupervised learning, which I will get to later, I noticed some entry errors in the sea level pressure (SLP) values for a few of the marathons. The SLP had been entered as 9999.9 on several occasions, which is impossible, so I went back and turned them into NA values and then used multiple imputations by chained equations to re-impute them to a more realistic value. Additionally, there was a column named STP, and I was unable to figure out what it was, even after much research. It also had many extremely abnormal values that I discovered, so I opted to remove it for the purposes of this project.
+
+```{r}
+minute_marathon_data <- marathon_data |>
+  mutate(male_win_min = period_to_seconds(
+    hms(gsub("0 days ", "", `Male Win`))
+  ) / 60) |>
+  mutate(female_win_min = period_to_seconds(
+    hms(gsub("0 days ", "", `Female Win`))
+  ) / 60) |>
+  mutate(avg_time_min = period_to_seconds(
+    hms(gsub("0 days ", "", `Average Time`))
+  ) / 60) |>
+  mutate(time_std_min = period_to_seconds(
+    hms(gsub("0 days ", "", `Time STD`))
+  ) / 60) |>
+  select(-STP) |>
+  mutate(SLP = na_if(SLP, 9999.9))
+
+mice1 <- mice(minute_marathon_data, method = "rf", seed = 1)
+fixed_marathon_data <- complete(mice1)
+```
+
+The locations of most marathons in this dataset are self-explanatory from their names, but a few are not, so here is a brief overview that may be helpful to keep in mind.
+
+Disney World Marathon: Orlando, FL
+
+Big Sur International Marathon: Carmel, CA
+
+Grandma's Marathon: Duluth, MN
+
+Marine Corps Marathon: Washington, D.C.
+
+Twin Cities Marathon: Minneapolis, MN
+
+St. George Marathon: St. George, UT
+
+**Exploratory Analysis**
+
+Before running any learning algorithms, I wanted to explore some relationships in the data and differences between the marathons. The dataset contains data on 20 different U.S. marathons from 2000 to 2022.
+
+First, I wanted to look at how average finishing time differs across the different marathons.
+
+```{r}
+fixed_marathon_data |>
+  ggplot() +
+  geom_density_ridges(show.legend = F, aes(x = avg_time_min, 
+                                           y = reorder(`Event Name`, avg_time_min),
+                          fill = reorder(`Event Name`, avg_time_min)))+
+  labs(
+    x = "Average Finishing Time (minutes)",
+    y = "Marathon",
+    title = "Average Finishing Time by Marathon",
+  ) +
+  theme_minimal()
+```
+
+Here, we can see that the Boston Marathon seems to be the fastest course by a significant margin, with an average finishing time typically just under four hours, whereas Honolulu is the slowest, spread between 5 hours and 40 minutes to over 6.5 hours. It's also noteworthy that some marathons are a lot more consistent than others. Houston, Minneapolis (Twin Cities Marathon), and San Francisco seem to be the most consistent, while Honolulu, Los Angeles, Portland, and Orlando (Disney World Marathon) have notably large spreads.
+
+When looking at winning times by males and females, we can see that Chicago is the fastest, on average, at the highest level. The graph is ordered by female winning times, but the men follow a similar pattern, so I kept the y-axis the same for both genders for simplicity. The only difference that stands out is that San Diego seems to be relatively faster, on average, for the men.
+
+```{r}
+male_female_data <- fixed_marathon_data |>
+  select(`Event Name`, male_win_min, female_win_min)|>
+  pivot_longer(
+  cols = c(male_win_min, female_win_min),
+  names_to = "Gender",
+  values_to = "Winning_Time") |>
+  mutate(Gender = gsub("female_win_min", "Female", Gender)) |>
+  mutate(Gender = gsub("male_win_min", "Male", Gender))
+
+male_female_data |>
+  ggplot() +
+  geom_density_ridges(show.legend = F, aes(x = Winning_Time, 
+                                           y = reorder(`Event Name`, Winning_Time),
+                          fill = reorder(`Event Name`, Winning_Time)))+
+  facet_wrap(~Gender) +
+  labs(
+    x = "Winning Time (minutes)",
+    y = "Marathon",
+    title = "Male/Female Winning Time by Marathon",
+  ) +
+  theme_minimal()
+```
+
+With some intuition from my own running about factors that may make a big difference, I wanted to look at each marathon's relationship to temperature and elevation, so I created a boxplot of temperature with a gradient reflecting the course's total elevation gain.
+
+```{r}
+fixed_marathon_data |>
+  group_by(`Event Name`) |>
+  ggplot() +
+  geom_boxplot(aes(
+    x = TEMP,
+    y = reorder(`Event Name`, TEMP),
+    fill = `Elev Gain`)) +
+  scale_fill_gradient(low = "#bfe7ae", 
+                      high = "#517940") +
+  labs(
+    x = "Temperature (°F)",
+    y = "Marathon Location",
+    fill = "Elevation Gain (ft)",
+    title = "Temperature Distribution by Marathon"
+  ) +
+  theme_minimal()
+```
+
+We can now see why Honolulu is the slowest course, on average. Its median temperature is 75°F with a very tight spread. Meanwhile, the Seattle Marathon typically records the lowest temperature, with a median temperature of around 42°F. We can also see that the Big Sur International Marathon, located in Carmel, CA, has the greatest elevation gain, at around 1,600ft, with San Francisco also notably high. Meanwhile, Chicago and Houston have the lowest gain, at 243ft and 225ft respectively.
+
+**Unsupervised Learning**
+
+In order to gain a better understanding of the data, I first scaled the data and used k-means clustering to identify different types of marathon environments. To decide how many clusters to make (k), I calculated the within-cluster sum of squares divided by the total sum of squares for each k from 2 to 10, since k = 1 would perfectly fit the data. I then built an elbow plot to visualize these values. Since k only took 9 values, I manually inputted each k into the kmeans function and typed its sum of squares ratio into the data frame. It wasn't the most efficient approach, but I was unsure how to build a function for it.
+
+```{r}
+marathon_cluster_data <- fixed_marathon_data |>
+  select(where(is.numeric), -`Event ID`, -STATION) |>
+  scale()
+
+set.seed(1)
+k <- 2   # changed k to the next integer then repeated the code until k=10
+km1 <- marathon_cluster_data |>
+  kmeans(centers = k)
+
+km1$tot.withinss / km1$totss
+
+km_elbow_data <- data.frame(
+  k = as.numeric(2:10),
+  wss_ratio = as.numeric(c("0.860", "0.750", "0.683", "0.556", "0.491",
+                "0.461", "0.432", "0.409", "0.391"))
+)
+
+km_elbow_data |>
+  ggplot() +
+  geom_line(show.legend = F, aes(x = k, y = wss_ratio, color = "red")) +
+  geom_point(show.legend = F, aes(x = k, y = wss_ratio, color = "red")) +
+  labs(
+    x = "Number of Clusters (k)",
+    y = "Within SS / Total SS",
+    title = "Eblow Plot of Variation Captured by k Clusters"
+  ) +
+  theme_minimal()
+```
+
+Here, we can see that the within sum of squares ratio decreases for each consecutive k, but I don't want to create too many clusters, so I chose 6 for my k-value because the change in the ratio begins to decrease.
+
+Next, I ran k-means clustering with k = 6, and visualized the z-scores within each cluster.
+
+```{r}
+set.seed(1)
+marathon_kmeans <- marathon_cluster_data |>
+  kmeans(centers = 6)
+
+marathon_kmeans$centers |>
+  as_tibble() |>
+  mutate(cluster_id = row_number()) |>
+  pivot_longer(-cluster_id) |>
+  ggplot() +
+  geom_tile(aes(x = factor(cluster_id), y = name, fill = value)) +
+  geom_text(aes(x = factor(cluster_id), y = name, label = round(value, 0)),
+            color = "white") +
+  scale_y_discrete(labels = c(
+    "WDSP" = "Wind Speed",
+    "VISIB" = "Visibility",
+    "time_std_min" = "Time Standard Deviation",
+    "TEMP" = "Temperature",
+    "SLP" = "Sea-Level Pressure",
+    "RELHUM" = "Relative Humidity",
+    "PRCP" = "Precipitation",
+    "MIN" = "Minimum Temperature",
+    "MAX" = "Maximum Temperature",
+    "Males" = "Male Participants",
+    "male_win_min" = "Male Winning Time",
+    "LONGITUDE" = "Longitude",
+    "LATITUDE" = "Latitude",
+    "Finishers" = "Number of Finishers",
+    "Elev" = "Elevation",
+    "Females" = "Female Participants",
+    "female_win_min" = "Female Winning Time",
+    "ELEVATION" = "Elevation",
+    "Elev Min" = "Minimum Elevation",
+    "Elev Max" = "Maximum Elevation",
+    "Elev Loss" = "Elevation Loss",
+    "Elev Gain" = "Elevation Gain",
+    "DEWP" = "Dew Point",
+    "avg_time_min" = "Average Marathon Time"
+  )) +
+  labs(
+    x = "Cluster Number",
+    y = "Variable",
+    fill = "z-score",
+    title = "Standardized Marathon Clusters"
+  ) +
+  theme_minimal()
+
+# Looking at which marathons are in which cluster:
+marathon_clusters <- minute_marathon_data |>
+  mutate(cluster = factor(marathon_kmeans$cluster)) |>
+  select(cluster, `Event Name`) |>
+  arrange(cluster)
+```
+
+These rounded z-scores reflect how many standard deviations each value is away from the mean of the dataset. We can see that elevation is a defining characteristic of cluster 6, containing marathons that are located at high elevations with substantial amounts of elevation loss and little elevation gain. After looking at the marathons within each cluster, I discovered that St. George is the only marathon in cluster 6, which is very interesting. Cluster 5 contains cooler-weather marathons with slightly faster average finishing times, while cluster 4 is slightly slower and contains warmer-weather marathons. Cluster 3 is substantially slow, on average, with much warmer and humid conditions. Cluster 2 contains very popular marathons, with high numbers of participants and faster finishing times. Lastly, cluster 1 contains smaller marathons with greater elevation changes.
+
+**Supervised Learning**
+
+I first used a random forest with 5-fold cross-validation to perform supervised learning. I gave the algorithm 50 different combinations of tuning parameters by allowing it to try up to 10 variables at each split and have a minimum node size of 1, 2, 5, 10, or 20. I assigned 80% (16) of the marathons to be training data while making sure the same marathons were not in both the training and testing data, and after running the forest, I made predictions on the remaining 20% (4).
+
+```{r}
+set.seed(1)
+
+unique_marathons <- unique(fixed_marathon_data$`Event Name`)
+  
+train_data <- sample(unique_marathons, 16)
+
+train <- fixed_marathon_data |> filter(`Event Name` %in% train_data)
+test <- fixed_marathon_data |> filter(!`Event Name` %in% train_data)
+
+
+# Set up 5-fold group cross-validation:
+folds <- groupKFold(train$`Event Name`)
+
+# Run random forest
+set.seed(1)
+forest1 <- train(
+  avg_time_min ~ `Elev Gain` + `Elev Loss` + ELEVATION + TEMP + 
+                  PRCP + DEWP + WDSP + RELHUM + SLP + VISIB,
+  data = train,
+  method = "ranger",
+  importance = "permutation",
+  tuneGrid = expand.grid(
+    mtry = 1:10,
+    min.node.size = c(1,2,5,10,20),
+    splitrule = "variance"
+  ),
+  trControl = trainControl(
+    method = "cv",
+    index = folds
+  )
+)
+
+forest1$bestTune
+
+test_preds <- predict(
+  forest1,
+  newdata = test
+)
+
+forest_results <- postResample(
+  pred = test_preds,
+  obs = test$avg_time_min
+)
+```
+
+The best tuning parameters ended up being an mtry of 1 and a minimum node size of 20. These parameters yielded a root mean squared error (RMSE) of 18.40 minutes, a mean absolute error (MAE) of 16.97 minutes, and an R-squared value of 0.046. This means the forest has a prediction error of 18.40 minutes and is off by 16.97 minutes, on average, from the actual average marathon times. The R-squared value is extremely weak, however. I next looked at variable importance with a visualization.
+
+```{r}
+varImp(forest1)
+
+importance_data <- data.frame(
+  Variable = c("Elevation Gain", 
+               "Elevation Loss",
+               "Elevation",
+               "Temperature",
+               "Dew Point",
+               "Relative Humidity",
+               "Wind Speed",
+               "Sea-Level Pressure",
+               "Visibility",
+               "Precipitation"),
+  Importance_Value = c(100.000, 92.003, 84.637, 60.236, 53.845, 16.879, 13.069,
+                       5.223, 2.667, 0.000)
+)
+
+importance_data |>
+  ggplot() +
+  geom_col(aes(y = reorder(Variable, Importance_Value), x = Importance_Value,
+               fill = Importance_Value)) +
+  scale_fill_gradient(low = "#bfe7ae", 
+                      high = "#517940",
+                      name = "Importance") +
+  labs(x = "Importance Value", 
+       y = "Variable",
+       title = "Random Forest Variable Importance") +
+  theme_minimal()
+```
+
+Here, it is apparent that elevation characteristics are the most important variables in making predictions, with dew point and temperature also being significant. Precipitation seems to have functionally zero importance, with visibility and sea-level pressure also being pretty insignificant.
+
+I compared this algorithm to Support Vector Regression (SVR) with a radial basis function (RBF) kernel to see whether prediction strength differs. Unlike a simple linear regression, SVR with an RBF kernel can capture nonlinear relationships between variables. For example, it can recognize that temperature and elevation may interact in more complex ways when predicting marathon times. The RBF kernel does this by measuring how similar observations are to one another, giving more influence to training observations with similar characteristics.
+
+Imagine comparing the Chicago and Houston marathons. Because both courses have relatively little elevation gain, their elevation characteristics are similar. However, their temperatures and other conditions may differ. The kernel combines all selected variables to calculate an overall similarity score between 0 and 1. A score closer to 1 means the marathons are more similar. The model then uses these similarity scores, along with weights learned during training, to predict average finishing time. Its main tuning parameters are sigma, which controls the width of the radial kernel and determines how strongly the model is influenced by nearby training observations, and C, which determines how much the model penalizes prediction errors.
+
+```{r}
+set.seed(1)
+svr1 <- train(
+  avg_time_min ~ `Elev Gain` + `Elev Loss` + ELEVATION + TEMP + PRCP + DEWP + WDSP +                   RELHUM + SLP + VISIB,
+  data = train,
+  method = "svmRadial",
+  preProcess = c("center", "scale"),
+  trControl = trainControl(
+    method = "cv",
+    index = folds
+  ),
+  tuneGrid = expand.grid(
+    sigma = c(0.0001, 0.001, 0.01, 0.1, 1),
+    C = c(0.01, 0.1, 1, 10, 100)),
+  metric = "RMSE"
+)
+
+svr1$bestTune
+
+test_preds_svr <- predict(
+  svr1,
+  newdata = test
+)
+
+svr_results <- postResample(
+  pred = test_preds_svr,
+  obs = test$avg_time_min
+)
+```
+
+This returned an RMSE value of 15.89 minutes, an MAE of 13.08 minutes, and an R-squared of 0.381. To easily compare these results to those of the random forest, I made a visualization comparing the two.
+
+```{r}
+combined_results <- data.frame(
+  Model = rep(c("Random Forest", "SVR"), each = 3),
+  Metric = rep(c("RMSE", "R2", "MAE"), times = 2),
+  Value = c(forest_results, svr_results)
+)
+
+combined_results |>
+  ggplot() +
+  geom_col(aes(x = Metric, y = Value, fill = Model),
+           position = "dodge") +
+  labs(
+    title = "Random Forest vs. Support Vector Regression Metrics"
+  ) +
+  theme_minimal()
+
+```
+
+Here, we can see that the support vector regression is actually stronger at making predictions than the random forest. It has a notably smaller MAE and RMSE, while its R-squared value of 0.381 indicates that the SVR explains 38.1% of the variation in average marathon times compared to only 4.6% by the random forest, a 33.5% decline. It's evident that the SVR is more effective in this situation
+
+To compare the support vector's predictions to the actual times, I created a scatterplot visualization.
+
+```{r}
+svr_plot_data <- data.frame(
+  Actual = test$avg_time_min,
+  Predicted = test_preds_svr
+)
+
+svr_plot_data |>
+ggplot() +
+  geom_point(show.legend = F, (aes(x = Actual, y = Predicted, color = "red")),
+             alpha = 0.8) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+  ) +
+  labs(
+    title = "Support Vector Regression: Actual vs. Predicted Marathon Times",
+    x = "Actual Average Marathon Time (minutes)",
+    y = "Predicted Average Marathon Time (minutes)"
+  ) +
+  theme_minimal()
+
+```
+
+We can see that the support vector regression tends to overestimate average marathon times, but it trends in the right direction. If I hadn't split the data by marathon, these results would have been falsely impressive, so I am satisfied with this outcome. Being able to train with all 20 of the marathons and test on a new set of marathons would have been more ideal.
+
+There are also several limitations to this analysis that should be mentioned. Average marathon finishing times do not account for differences in the abilities or demographics of participants across races. Additionally, the dataset contains only 20 U.S. marathons over a 22-year period, limiting the range of courses and conditions represented. Other potentially important factors, such as degree of turns, course surface, and individual characteristics, were also not considered in this analysis and could have a significant impact on average finishing times.
+
+**Conclusion**
+
+For runners, these findings suggest that race-day planning should account for the specific characteristics of a marathon rather than relying solely on personal fitness or previous finishing times. Runners targeting a personal best may benefit from considering flatter courses, like Chicago or Houston, and paying close attention to temperature and humidity conditions. In warmer environments, adjusting pacing expectations and race-day hydration strategies may also be important.
